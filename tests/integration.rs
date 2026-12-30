@@ -916,6 +916,70 @@ fn week_time_recordings_over_a_week_apart_are_warned_about() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Overwrite the little-endian u64 at `offset` of the file at `path`.
+fn patch_u64(path: &Path, offset: u64, value: u64) {
+    let mut data = read_file(path);
+    data[offset as usize..offset as usize + 8].copy_from_slice(&value.to_le_bytes());
+    std::fs::write(path, data).unwrap();
+}
+
+#[test]
+fn evlr_start_and_lengths_are_checked_before_reading() {
+    // What a header states about its EVLRs is checked against the file
+    // before anything is read: a wrong start or length must not load
+    // other bytes, up to the whole file, as a record. The conversion
+    // goes on with the records read so far.
+    let dir = std::env::temp_dir().join(format!("copc_evlr_bounds_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, output) = (dir.join("in.las"), dir.join("out.copc.laz"));
+    let write_input = || -> u64 {
+        write_las_with_records(
+            &input,
+            vec![record("EPOCH", 8000, b"2015")],
+            vec![record("FIRST", 1, b"one"), record("SECOND", 2, b"two")],
+        );
+        read_las_header(&read_file(&input)).evlr_start
+    };
+    let convert = || -> (Vec<u8>, String) {
+        let result = Command::new(converter_bin())
+            .arg(&input)
+            .arg(&output)
+            .args(["--progress", "plain"])
+            .output()
+            .expect("failed to run copc_converter");
+        assert!(result.status.success(), "converter exited with error");
+        common::assert_valid_copc(&output);
+        (
+            read_file(&output),
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        )
+    };
+
+    // A count without a start means no EVLRs, as in `las`: the file's
+    // own header is not parsed as one.
+    write_input();
+    patch_u64(&input, 235, 0);
+    let (data, stderr) = convert();
+    assert!(!stderr.contains("EVLR"), "start 0: {stderr}");
+    assert_eq!(
+        find_vlr(&data, "EPOCH", 8000).as_deref(),
+        Some(&b"2015"[..])
+    );
+    assert_eq!(find_evlr(&data, "FIRST", 1), None);
+
+    // A length beyond the end of the file stops at that record.
+    let start = write_input();
+    patch_u64(&input, start + 60 + 3 + 20, 6_000_000_000_000_000_000);
+    let (data, stderr) = convert();
+    assert!(
+        stderr.contains("EVLR SECOND/2 states 6000000000000000000 bytes, but only 3 are left"),
+        "length: {stderr}"
+    );
+    assert_eq!(find_evlr(&data, "FIRST", 1).as_deref(), Some(&b"one"[..]));
+    assert_eq!(find_evlr(&data, "SECOND", 2), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_input_writes_readable_hierarchy() {
     // Readers start at the root hierarchy entry; with no points there must

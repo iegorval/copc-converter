@@ -1394,11 +1394,22 @@ fn read_forwardable_evlrs(path: &Path, out: &mut Vec<ForwardedVlr>) -> Result<()
     if file.read_exact(&mut header).is_err() || header[24..26] != [1, 4] {
         return Ok(());
     }
+    let point_data_start = u64::from(u32::from_le_bytes(header[96..100].try_into()?));
     let start = u64::from_le_bytes(header[235..243].try_into()?);
     let count = u32::from_le_bytes(header[243..247].try_into()?);
-    if count == 0 {
+    // As in `las`, a file has EVLRs only when both fields say so.
+    if count == 0 || start == 0 {
         return Ok(());
     }
+    // Nothing a header states is read before it is checked against the
+    // file: a wrong start or length would otherwise load the bytes of
+    // something else, up to the whole file, as a record.
+    let file_len = file.get_ref().metadata()?.len();
+    anyhow::ensure!(
+        (point_data_start..file_len).contains(&start),
+        "the header places the EVLRs at byte {start}, outside the file's \
+         {point_data_start}..{file_len} after the header records"
+    );
     file.seek(SeekFrom::Start(start))?;
     for _ in 0..count {
         let mut record = [0u8; 60];
@@ -1406,16 +1417,17 @@ fn read_forwardable_evlrs(path: &Path, out: &mut Vec<ForwardedVlr>) -> Result<()
         let user_id = las_string(&record[2..18]);
         let record_id = u16::from_le_bytes(record[18..20].try_into()?);
         let length = u64::from_le_bytes(record[20..28].try_into()?);
+        let left = file_len.saturating_sub(file.stream_position()?);
+        anyhow::ensure!(
+            length <= left,
+            "EVLR {user_id}/{record_id} states {length} bytes, but only {left} are left in the file"
+        );
         if is_converter_owned_vlr(&user_id, record_id) {
             file.seek_relative(i64::try_from(length)?)?;
             continue;
         }
-        let mut data = Vec::new();
-        file.by_ref().take(length).read_to_end(&mut data)?;
-        anyhow::ensure!(
-            data.len() as u64 == length,
-            "EVLR {user_id}/{record_id} runs past the end of the file"
-        );
+        let mut data = vec![0u8; usize::try_from(length)?];
+        file.read_exact(&mut data)?;
         out.push(ForwardedVlr {
             user_id,
             record_id,
@@ -3672,6 +3684,99 @@ impl Drop for OctreeBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A LAS 1.4 file of a header, 8 bytes of point data and `records`
+    /// as EVLRs (user id, stated length, payload), with the header's EVLR
+    /// start and count as given (`None`: where the EVLRs are).
+    fn write_evlr_file(
+        name: &str,
+        start: Option<u64>,
+        count: u32,
+        records: &[(&str, u64, &[u8])],
+    ) -> PathBuf {
+        let mut data = vec![0u8; 375 + 8];
+        data[..4].copy_from_slice(b"LASF");
+        data[24..26].copy_from_slice(&[1, 4]);
+        data[96..100].copy_from_slice(&375u32.to_le_bytes());
+        data[235..243].copy_from_slice(&start.unwrap_or(383).to_le_bytes());
+        data[243..247].copy_from_slice(&count.to_le_bytes());
+        for (user_id, length, payload) in records {
+            let mut record = [0u8; 60];
+            record[2..2 + user_id.len()].copy_from_slice(user_id.as_bytes());
+            record[18..20].copy_from_slice(&7u16.to_le_bytes());
+            record[20..28].copy_from_slice(&length.to_le_bytes());
+            data.extend_from_slice(&record);
+            data.extend_from_slice(payload);
+        }
+        let path =
+            std::env::temp_dir().join(format!("copc_evlr_{}_{name}.las", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    fn read_evlrs(path: &Path) -> (Vec<(String, Vec<u8>)>, Option<String>) {
+        let mut evlrs = Vec::new();
+        let error = read_forwardable_evlrs(path, &mut evlrs).err();
+        let _ = std::fs::remove_file(path);
+        (
+            evlrs.into_iter().map(|v| (v.user_id, v.data)).collect(),
+            error.map(|e| e.to_string()),
+        )
+    }
+
+    /// What a header states about its EVLRs is checked against the file
+    /// before any of it is read as a record.
+    #[test]
+    fn evlrs_are_read_only_within_the_file() {
+        let two: [(&str, u64, &[u8]); 2] = [("FIRST", 3, b"one"), ("SECOND", 3, b"two")];
+        let both = vec![
+            ("FIRST".to_owned(), b"one".to_vec()),
+            ("SECOND".to_owned(), b"two".to_vec()),
+        ];
+
+        assert_eq!(
+            read_evlrs(&write_evlr_file("ok", None, 2, &two)),
+            (both, None)
+        );
+
+        // A count without a start, or a start without a count: no EVLRs.
+        assert_eq!(
+            read_evlrs(&write_evlr_file("start0", Some(0), 2, &two)),
+            (vec![], None)
+        );
+        assert_eq!(
+            read_evlrs(&write_evlr_file("count0", None, 0, &two)),
+            (vec![], None)
+        );
+
+        // A start inside the header or past the end is not followed.
+        for start in [100, 374, 509, 10_000] {
+            let (evlrs, error) = read_evlrs(&write_evlr_file("start", Some(start), 2, &two));
+            assert!(evlrs.is_empty(), "start {start}");
+            let error = error.unwrap_or_default();
+            assert!(
+                error.contains(&format!("at byte {start}")),
+                "start {start}: {error}"
+            );
+        }
+
+        // A length the file cannot hold stops at that record, whether it
+        // would be forwarded or skipped; those before it are kept.
+        for (user_id, length) in [("SECOND", 4), ("SECOND", u64::MAX), ("copc", 4)] {
+            let records: [(&str, u64, &[u8]); 2] =
+                [("FIRST", 3, b"one"), (user_id, length, b"two")];
+            let (evlrs, error) = read_evlrs(&write_evlr_file("length", None, 2, &records));
+            assert_eq!(evlrs, vec![("FIRST".to_owned(), b"one".to_vec())]);
+            let expected =
+                format!("EVLR {user_id}/7 states {length} bytes, but only 3 are left in the file");
+            assert_eq!(error.as_deref(), Some(expected.as_str()));
+        }
+
+        // More records stated than the file holds.
+        let (evlrs, error) = read_evlrs(&write_evlr_file("count", None, 3, &two));
+        assert_eq!(evlrs.len(), 2);
+        assert!(error.is_some());
+    }
 
     #[test]
     fn epsg_codes_of_four_and_five_digits_are_read_from_wkt() {
