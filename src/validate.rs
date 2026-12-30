@@ -4,6 +4,7 @@ use crate::extra_bytes::{ParsedExtraBytes, diff_schemas, merge_stats_into_canoni
 use crate::octree::{
     CrsKind, ForwardedVlr, ScanResult, get_epsg_from_wkt_crs_bytes, input_to_copc_format,
 };
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use tracing::{debug, warn};
 
@@ -114,6 +115,40 @@ pub(crate) fn normalize_assigned_wkt(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         wkt.len()
     );
     Ok(wkt)
+}
+
+/// One warning for each header record of the inputs that the output
+/// does not carry, by user id and record id: a record whose content
+/// differs between the inputs, or that only some of them hold, whichever
+/// input that is.
+fn dropped_record_warnings(results: &[ScanResult], forwarded_vlrs: &[ForwardedVlr]) -> Vec<String> {
+    let kept: BTreeSet<(&str, u16)> = forwarded_vlrs
+        .iter()
+        .map(|v| (v.user_id.as_str(), v.record_id))
+        .collect();
+    let held: BTreeSet<(&str, u16)> = results
+        .iter()
+        .flat_map(|r| &r.forwarded_vlr_digests)
+        .map(|(user_id, record_id, _)| (user_id.as_str(), *record_id))
+        .collect();
+    held.difference(&kept)
+        .map(|&(user_id, record_id)| {
+            let holders = results
+                .iter()
+                .filter(|r| {
+                    r.forwarded_vlr_digests
+                        .iter()
+                        .any(|(u, id, _)| u == user_id && *id == record_id)
+                })
+                .count();
+            let reason = if holders == results.len() {
+                "its content differs between the inputs".to_owned()
+            } else {
+                format!("only {holders} of the {} inputs hold it", results.len())
+            };
+            format!("Header record {user_id}/{record_id} is not written to the output: {reason}")
+        })
+        .collect()
 }
 
 /// A GPS week, in nanoseconds.
@@ -353,6 +388,9 @@ pub fn validate(
         "Forwarding {} of the first input's {candidates} uninterpreted header records",
         forwarded_vlrs.len()
     );
+    for message in dropped_record_warnings(results, &forwarded_vlrs) {
+        warn!("{message}");
+    }
     if let Some(message) =
         week_time_span_warning(merged_time_range, &forwarded_vlrs, gps_time_standard)
     {
@@ -873,6 +911,34 @@ mod tests {
         ];
         let v = validate(&files, &mixed, None, None, vec![a], None, None).unwrap();
         assert!(v.forwarded_vlrs.is_empty());
+    }
+
+    /// Every record the output lacks is named once, with the reason, also
+    /// when it is the first input that lacks it. Kept records are not.
+    #[test]
+    fn dropped_records_are_warned_about_by_name() {
+        let shared = forwarded("EPOCH", b"2015");
+        let a = [
+            shared.clone(),
+            forwarded("TILE", b"a"),
+            forwarded("ONLY_A", b"a"),
+        ];
+        let b = [
+            shared.clone(),
+            forwarded("TILE", b"b"),
+            forwarded("ONLY_B", b"b"),
+        ];
+        let results = [result_with_records(&a), result_with_records(&b)];
+
+        assert_eq!(
+            dropped_record_warnings(&results, std::slice::from_ref(&shared)),
+            [
+                "Header record ONLY_A/1 is not written to the output: only 1 of the 2 inputs hold it",
+                "Header record ONLY_B/1 is not written to the output: only 1 of the 2 inputs hold it",
+                "Header record TILE/1 is not written to the output: its content differs between the inputs",
+            ]
+        );
+        assert!(dropped_record_warnings(&results[..1], &a).is_empty());
     }
 
     /// Only week-time recordings spanning more than a week are warned about.

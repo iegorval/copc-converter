@@ -770,7 +770,7 @@ fn unknown_header_records_are_forwarded() {
 #[test]
 fn header_records_the_inputs_disagree_on_are_dropped() {
     // In a merge only a record every input holds with the same payload
-    // still describes the output.
+    // still describes the output. Each dropped record is warned about.
     let dir = std::env::temp_dir().join(format!("copc_forward_merge_{}", std::process::id()));
     let inputs = dir.join("in");
     std::fs::create_dir_all(&inputs).unwrap();
@@ -788,11 +788,19 @@ fn header_records_the_inputs_disagree_on_are_dropped() {
         vec![
             record("TILE_NAME", 9300, b"tile b"),
             record("EPOCH", 8000, b"2015"),
+            record("ONLY_IN_B", 2, b"b"),
         ],
         Vec::new(),
     );
     let output = dir.join("out.copc.laz");
-    run_converter(&inputs, &output);
+    let result = Command::new(converter_bin())
+        .arg(&inputs)
+        .arg(&output)
+        .args(["--progress", "plain"])
+        .output()
+        .expect("failed to run copc_converter");
+    assert!(result.status.success(), "converter exited with error");
+    common::assert_valid_copc(&output);
     let data = read_file(&output);
 
     assert_eq!(
@@ -801,6 +809,19 @@ fn header_records_the_inputs_disagree_on_are_dropped() {
     );
     assert_eq!(find_vlr(&data, "TILE_NAME", 9300), None);
     assert_eq!(find_vlr(&data, "ONLY_IN_A", 1), None);
+    assert_eq!(find_vlr(&data, "ONLY_IN_B", 2), None);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    for warning in [
+        "TILE_NAME/9300 is not written to the output: its content differs between the inputs",
+        "ONLY_IN_A/1 is not written to the output: only 1 of the 2 inputs hold it",
+        "ONLY_IN_B/2 is not written to the output: only 1 of the 2 inputs hold it",
+    ] {
+        assert!(stderr.contains(warning), "missing {warning:?} in: {stderr}");
+    }
+    assert!(
+        !stderr.contains("EPOCH"),
+        "a kept record is not warned about: {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
