@@ -23,7 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output carries one WKT record), the Extra Bytes record (merged as
   before), waveform records, and records tied to the input's point
   order (`laszip encoded`, `copc`, `copc_temporal`, a `LAStools` spatial
-  index). An EVLR start or length that does not fit the file is reported
+  index), and with `--assign-crs` a producer's own copies of the CRS
+  (`CRS_*` records of Phoenix SpatialExplorer), which would contradict
+  the assigned one. An EVLR start or length that does not fit the file is reported
   and the conversion goes on with the records read so far.
 
 ## [0.18.1] - 2026-11-27

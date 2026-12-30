@@ -117,11 +117,23 @@ pub(crate) fn normalize_assigned_wkt(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(wkt)
 }
 
+/// Whether a record is a producer's own copy of the CRS: Phoenix
+/// SpatialExplorer writes it in several encodings (`CRS_EPSG`,
+/// `CRS_WKT2_2019`, `CRS_PROJ_JSON`, ...) beside the LAS WKT record.
+/// With an assigned CRS these would contradict the output's WKT.
+fn is_producer_crs_record(user_id: &str) -> bool {
+    user_id.starts_with("CRS_")
+}
+
 /// One warning for each header record of the inputs that the output
 /// does not carry, by user id and record id: a record whose content
 /// differs between the inputs, or that only some of them hold, whichever
-/// input that is.
-fn dropped_record_warnings(results: &[ScanResult], forwarded_vlrs: &[ForwardedVlr]) -> Vec<String> {
+/// input that is, or a producer's copy of the CRS when one is assigned.
+fn dropped_record_warnings(
+    results: &[ScanResult],
+    forwarded_vlrs: &[ForwardedVlr],
+    crs_assigned: bool,
+) -> Vec<String> {
     let kept: BTreeSet<(&str, u16)> = forwarded_vlrs
         .iter()
         .map(|v| (v.user_id.as_str(), v.record_id))
@@ -141,7 +153,9 @@ fn dropped_record_warnings(results: &[ScanResult], forwarded_vlrs: &[ForwardedVl
                         .any(|(u, id, _)| u == user_id && *id == record_id)
                 })
                 .count();
-            let reason = if holders == results.len() {
+            let reason = if crs_assigned && is_producer_crs_record(user_id) {
+                "it holds the inputs' CRS, which the assigned CRS replaces".to_owned()
+            } else if holders == results.len() {
                 "its content differs between the inputs".to_owned()
             } else {
                 format!("only {holders} of the {} inputs hold it", results.len())
@@ -371,6 +385,9 @@ pub fn validate(
     let forwarded_vlrs: Vec<ForwardedVlr> = forwarded_vlrs
         .into_iter()
         .filter_map(|mut vlr| {
+            if assigned_wkt.is_some() && is_producer_crs_record(&vlr.user_id) {
+                return None;
+            }
             if let (Some(own), Some(merged)) = (vlr.time_range(), merged_time_range) {
                 if own != merged {
                     vlr.set_time_range(merged);
@@ -388,7 +405,7 @@ pub fn validate(
         "Forwarding {} of the first input's {candidates} uninterpreted header records",
         forwarded_vlrs.len()
     );
-    for message in dropped_record_warnings(results, &forwarded_vlrs) {
+    for message in dropped_record_warnings(results, &forwarded_vlrs, assigned_wkt.is_some()) {
         warn!("{message}");
     }
     if let Some(message) =
@@ -931,14 +948,36 @@ mod tests {
         let results = [result_with_records(&a), result_with_records(&b)];
 
         assert_eq!(
-            dropped_record_warnings(&results, std::slice::from_ref(&shared)),
+            dropped_record_warnings(&results, std::slice::from_ref(&shared), false),
             [
                 "Header record ONLY_A/1 is not written to the output: only 1 of the 2 inputs hold it",
                 "Header record ONLY_B/1 is not written to the output: only 1 of the 2 inputs hold it",
                 "Header record TILE/1 is not written to the output: its content differs between the inputs",
             ]
         );
-        assert!(dropped_record_warnings(&results[..1], &a).is_empty());
+        assert!(dropped_record_warnings(&results[..1], &a, false).is_empty());
+    }
+
+    /// An assigned CRS replaces the inputs': a producer's own copies of
+    /// it are not forwarded, and the warning says why. Without one they
+    /// are forwarded like any other record.
+    #[test]
+    fn validate_drops_producer_crs_records_when_a_crs_is_assigned() {
+        let files = vec![PathBuf::from("a.laz")];
+        let epoch = forwarded("EPOCH", b"2015");
+        let records = vec![forwarded("CRS_EPSG", b"32631"), epoch.clone()];
+        let results = [result_with_records(&records)];
+
+        let v = validate(&files, &results, None, None, records.clone(), None, None).unwrap();
+        assert_eq!(v.forwarded_vlrs, records);
+
+        let v = validate(&files, &results, None, None, records, None, Some(WGS84_WKT)).unwrap();
+        assert_eq!(v.forwarded_vlrs, vec![epoch]);
+        assert_eq!(
+            dropped_record_warnings(&results, &v.forwarded_vlrs, true),
+            ["Header record CRS_EPSG/1 is not written to the output: \
+              it holds the inputs' CRS, which the assigned CRS replaces"]
+        );
     }
 
     /// Only week-time recordings spanning more than a week are warned about.

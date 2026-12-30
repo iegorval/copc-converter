@@ -679,6 +679,71 @@ fn assigned_crs_from_an_epsg_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn assigned_crs_drops_the_producers_crs_records() {
+    // Phoenix SpatialExplorer repeats the CRS in records of its own.
+    // With an assigned CRS they would contradict the output's WKT, so
+    // they are dropped with a warning; other records are still forwarded.
+    let dir = std::env::temp_dir().join(format!("copc_assign_vendor_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (input, output) = (dir.join("in.las"), dir.join("out.copc.laz"));
+    write_las_with_records(
+        &input,
+        vec![
+            record("CRS_EPSG", 9600, b"32631"),
+            record("CRS_WKT2_2019", 9702, b"PROJCRS[\"WGS 84 / UTM zone 31N\"]"),
+            record("EPOCH", 8000, b"2015"),
+        ],
+        Vec::new(),
+    );
+    let convert = |extra_args: &[&str]| -> (Vec<u8>, String) {
+        let result = Command::new(converter_bin())
+            .arg(&input)
+            .arg(&output)
+            .args(["--progress", "plain"])
+            .args(extra_args)
+            .output()
+            .expect("failed to run copc_converter");
+        assert!(result.status.success(), "converter exited with error");
+        common::assert_valid_copc(&output);
+        (
+            read_file(&output),
+            String::from_utf8_lossy(&result.stderr).into_owned(),
+        )
+    };
+
+    let (data, stderr) = convert(&[]);
+    assert_eq!(
+        find_vlr(&data, "CRS_EPSG", 9600).as_deref(),
+        Some(&b"32631"[..])
+    );
+    assert!(!stderr.contains("WARN"), "no CRS assigned: {stderr}");
+
+    let (data, stderr) = convert(&["--assign-crs", "EPSG:28992"]);
+    assert_eq!(find_vlr(&data, "CRS_EPSG", 9600), None);
+    assert_eq!(find_vlr(&data, "CRS_WKT2_2019", 9702), None);
+    assert_eq!(
+        find_vlr(&data, "EPOCH", 8000).as_deref(),
+        Some(&b"2015"[..])
+    );
+    assert!(find_vlr(&data, "LASF_Projection", 2112).is_some());
+    for record in ["CRS_EPSG/9600", "CRS_WKT2_2019/9702"] {
+        let warning = format!(
+            "Header record {record} is not written to the output: \
+             it holds the inputs' CRS, which the assigned CRS replaces"
+        );
+        assert!(
+            stderr.contains(&warning),
+            "missing {warning:?} in: {stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("EPOCH"),
+        "a kept record is not warned about: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn record(user_id: &str, record_id: u16, data: &[u8]) -> las::Vlr {
     las::Vlr {
         user_id: user_id.into(),
