@@ -679,6 +679,222 @@ fn assigned_crs_from_an_epsg_code() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn record(user_id: &str, record_id: u16, data: &[u8]) -> las::Vlr {
+    las::Vlr {
+        user_id: user_id.into(),
+        record_id,
+        description: format!("{user_id} description"),
+        data: data.to_vec(),
+    }
+}
+
+/// Write a small format-6 LAS 1.4 file holding the given header records.
+fn write_las_with_records(path: &Path, vlrs: Vec<las::Vlr>, evlrs: Vec<las::Vlr>) {
+    let mut builder = las::Builder::from((1, 4));
+    builder.point_format = las::point::Format::new(6).unwrap();
+    builder.vlrs = vlrs;
+    builder.evlrs = evlrs;
+    let mut writer = las::Writer::from_path(path, builder.into_header().unwrap()).unwrap();
+    for i in 0..50 {
+        writer
+            .write_point(las::Point {
+                x: f64::from(i),
+                y: f64::from(i),
+                z: 0.0,
+                return_number: 1,
+                number_of_returns: 1,
+                gps_time: Some(f64::from(i)),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    writer.close().unwrap();
+}
+
+#[test]
+fn unknown_header_records_are_forwarded() {
+    // Producer records the converter does not interpret reach the output
+    // with their payload and description, VLRs as VLRs and EVLRs as EVLRs.
+    // Records it writes itself, or that index the input's point order, do
+    // not: converting the output again adds nothing.
+    let dir = std::env::temp_dir().join(format!("copc_forward_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.las");
+    let large = vec![7u8; 70_000];
+    write_las_with_records(
+        &input,
+        vec![
+            record("TIME_FORMAT", 9200, b"gps week seconds"),
+            record("CRS_WKT2_2015", 9700, b""),
+            record("LASF_Spec", 3, b"text area"),
+            record("LAStools", 30, b"spatial index of the input"),
+        ],
+        vec![record("Producer", 7, &large)],
+    );
+    let output = dir.join("out.copc.laz");
+    run_converter(&input, &output);
+    let data = read_file(&output);
+
+    assert_eq!(
+        find_vlr(&data, "TIME_FORMAT", 9200).as_deref(),
+        Some(&b"gps week seconds"[..])
+    );
+    assert_eq!(
+        find_vlr(&data, "CRS_WKT2_2015", 9700).as_deref(),
+        Some(&b""[..])
+    );
+    assert_eq!(
+        find_vlr(&data, "LASF_Spec", 3).as_deref(),
+        Some(&b"text area"[..])
+    );
+    assert_eq!(find_vlr(&data, "LAStools", 30), None);
+    assert_eq!(find_evlr(&data, "Producer", 7), Some(large));
+    assert!(find_evlr(&data, "copc", 1000).is_some());
+    let header = las::Reader::from_path(&output).unwrap().header().clone();
+    let time_format = header
+        .vlrs()
+        .iter()
+        .find(|v| v.user_id == "TIME_FORMAT")
+        .unwrap();
+    assert_eq!(time_format.description, "TIME_FORMAT description");
+
+    let again = dir.join("again.copc.laz");
+    run_converter(&output, &again);
+    let again_header = read_las_header(&read_file(&again));
+    let first_header = read_las_header(&data);
+    assert_eq!(again_header.num_vlrs, first_header.num_vlrs);
+    assert_eq!(again_header.num_evlrs, first_header.num_evlrs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn header_records_the_inputs_disagree_on_are_dropped() {
+    // In a merge only a record every input holds with the same payload
+    // still describes the output.
+    let dir = std::env::temp_dir().join(format!("copc_forward_merge_{}", std::process::id()));
+    let inputs = dir.join("in");
+    std::fs::create_dir_all(&inputs).unwrap();
+    write_las_with_records(
+        &inputs.join("a.las"),
+        vec![
+            record("EPOCH", 8000, b"2015"),
+            record("TILE_NAME", 9300, b"tile a"),
+            record("ONLY_IN_A", 1, b"a"),
+        ],
+        Vec::new(),
+    );
+    write_las_with_records(
+        &inputs.join("b.las"),
+        vec![
+            record("TILE_NAME", 9300, b"tile b"),
+            record("EPOCH", 8000, b"2015"),
+        ],
+        Vec::new(),
+    );
+    let output = dir.join("out.copc.laz");
+    run_converter(&inputs, &output);
+    let data = read_file(&output);
+
+    assert_eq!(
+        find_vlr(&data, "EPOCH", 8000).as_deref(),
+        Some(&b"2015"[..])
+    );
+    assert_eq!(find_vlr(&data, "TILE_NAME", 9300), None);
+    assert_eq!(find_vlr(&data, "ONLY_IN_A", 1), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recording_time_ranges_are_merged() {
+    // `CG_TIME_RANGE` gives the GPS week of files whose point times are
+    // seconds of the week, so a merge keeps it, spanning every input's
+    // recording; it is dropped only when an input has none.
+    let dir = std::env::temp_dir().join(format!("copc_time_range_{}", std::process::id()));
+    let (all, some) = (dir.join("all"), dir.join("some"));
+    for inputs in [&all, &some] {
+        std::fs::create_dir_all(inputs).unwrap();
+        write_las_with_records(
+            &inputs.join("a.las"),
+            vec![record(
+                "CG_TIME_RANGE",
+                9300,
+                b"1457286142193067000-1457303384000173320",
+            )],
+            Vec::new(),
+        );
+    }
+    write_las_with_records(
+        &all.join("b.las"),
+        vec![record(
+            "CG_TIME_RANGE",
+            9300,
+            b"1457200000000000000-1457290000000000000",
+        )],
+        Vec::new(),
+    );
+    write_las_with_records(&some.join("b.las"), Vec::new(), Vec::new());
+
+    let output = dir.join("out.copc.laz");
+    run_converter(&all, &output);
+    assert_eq!(
+        find_vlr(&read_file(&output), "CG_TIME_RANGE", 9300).as_deref(),
+        Some(&b"1457200000000000000-1457303384000173320"[..])
+    );
+    run_converter(&some, &output);
+    assert_eq!(find_vlr(&read_file(&output), "CG_TIME_RANGE", 9300), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn week_time_recordings_over_a_week_apart_are_warned_about() {
+    // Seconds of the GPS week repeat after 7 days, so a reader cannot tell
+    // the week of a point of such a merge. The output is still written.
+    let dir = std::env::temp_dir().join(format!("copc_week_span_{}", std::process::id()));
+    let (near, far) = (dir.join("near"), dir.join("far"));
+    let tile = |folder: &Path, name: &str, range: &[u8]| {
+        std::fs::create_dir_all(folder).unwrap();
+        write_las_with_records(
+            &folder.join(name),
+            vec![
+                record("TIME_FORMAT", 9200, b"Time of Week (seconds)"),
+                record("CG_TIME_RANGE", 9300, range),
+            ],
+            Vec::new(),
+        );
+    };
+    for folder in [&near, &far] {
+        tile(folder, "a.las", b"1457286142193067000-1457303384000173320");
+    }
+    tile(&near, "b.las", b"1457803384000173320-1457806984000173320");
+    tile(&far, "b.las", b"1457977384000173320-1457980984000173320");
+
+    let output = dir.join("out.copc.laz");
+    let warnings = |inputs: &Path| -> String {
+        let result = Command::new(converter_bin())
+            .arg(inputs)
+            .arg(&output)
+            .args(["--progress", "plain"])
+            .output()
+            .expect("failed to run copc_converter");
+        assert!(result.status.success(), "converter exited with error");
+        common::assert_valid_copc(&output);
+        String::from_utf8_lossy(&result.stderr).into_owned()
+    };
+
+    let stderr = warnings(&near);
+    assert!(!stderr.contains("WARN"), "6 days apart: {stderr}");
+    let stderr = warnings(&far);
+    assert!(
+        stderr.contains("span 8.0 days") && stderr.contains("seconds of the GPS week"),
+        "8 days apart: {stderr}"
+    );
+    assert_eq!(
+        find_vlr(&read_file(&output), "CG_TIME_RANGE", 9300).as_deref(),
+        Some(&b"1457286142193067000-1457980984000173320"[..])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn empty_input_writes_readable_hierarchy() {
     // Readers start at the root hierarchy entry; with no points there must

@@ -14,6 +14,7 @@ A fast, memory-efficient converter that turns LAS/LAZ point cloud files into [CO
 - Parallel reading, octree construction, and LAZ compression via rayon
 - Preserves WKT and GeoTIFF CRS from input files (GeoTIFF EPSG codes are translated to WKT for the output), or labels the output with a CRS you give (`--assign-crs EPSG:28992`) when the inputs' own records are missing, wrong or disagree
 - Preserves LAS Extra Bytes (per-point user-defined attributes such as classification probabilities, intensity ratios, or producer-specific labels) end-to-end, with per-file min/max stats merged honestly into the output VLR
+- Forwards the header records it does not interpret (a producer's VLRs and EVLRs, such as a time format, an acquisition epoch or extra CRS encodings) to the output unchanged; in a merge, only those every input holds with the same payload, and a `CG_TIME_RANGE` recording time range spanning all inputs
 - Optional temporal index for GPS-time-based filtering ([spec](https://github.com/360-geo/copc/blob/master/copc-temporal/docs/temporal-index-spec.md))
 - Output checked in CI: every test conversion is decoded and validated against the COPC 1.0 / LAS 1.4 specs, and also read by PDAL and [copc-validator](https://github.com/hobuinc/copc-validator)
 

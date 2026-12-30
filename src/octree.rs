@@ -32,7 +32,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 // ---------------------------------------------------------------------------
 // Distribute constants and helper types
@@ -1253,6 +1253,14 @@ pub struct ScanResult {
     /// when the chunk table can't be read). Decides whether the file can be
     /// decoded in parallel within the memory budget.
     pub max_laz_chunk_points: u64,
+    /// Digests of the file's header records that the converter does not
+    /// interpret. Validate forwards a record of the first file only when
+    /// every other file lists the same digest.
+    pub forwarded_vlr_digests: Vec<VlrDigest>,
+    /// The file's recording time range, when it holds a `CG_TIME_RANGE`
+    /// record (see [`ForwardedVlr::time_range`]). Validate writes the
+    /// span of all inputs into the output's record.
+    pub recording_time_range: Option<(u64, u64)>,
 }
 
 /// Per-file CRS identity: small enough to hold once per `ScanResult` even
@@ -1276,6 +1284,147 @@ pub struct ScanOutput {
     /// one. `None` when no input declares extra bytes. Validated to be
     /// byte-identical across all input files.
     pub canonical_extra_bytes_vlr: Option<Vec<u8>>,
+    /// The first file's header records that the converter does not
+    /// interpret. Validate keeps those every input agrees on (see
+    /// [`ScanResult::forwarded_vlr_digests`]) for the output.
+    pub forwarded_vlrs: Vec<ForwardedVlr>,
+}
+
+/// A header record (VLR or EVLR) of the inputs that the converter does not
+/// interpret and writes to the output as it found it: producer metadata
+/// such as a time format, an acquisition epoch or extra CRS encodings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForwardedVlr {
+    pub user_id: String,
+    pub record_id: u16,
+    pub description: String,
+    pub data: Vec<u8>,
+    /// The input stores it after the point data (an EVLR); so does the output.
+    pub extended: bool,
+}
+
+impl ForwardedVlr {
+    /// What identifies this record across input files.
+    pub fn digest(&self) -> VlrDigest {
+        (self.user_id.clone(), self.record_id, bytes_hash(&self.data))
+    }
+
+    /// Start and end of the recording when this is a `CG_TIME_RANGE`
+    /// record (Phoenix SpatialExplorer): the text `<start>-<end>`, in
+    /// nanoseconds of GPS time. It gives the GPS week of files whose
+    /// point times are seconds of the week.
+    pub fn time_range(&self) -> Option<(u64, u64)> {
+        if self.user_id != "CG_TIME_RANGE" || self.record_id != 9300 {
+            return None;
+        }
+        let text = std::str::from_utf8(&self.data).ok()?;
+        let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+        let (start, end) = text.split_once('-')?;
+        Some((start.parse().ok()?, end.parse().ok()?))
+    }
+
+    /// Rewrite a `CG_TIME_RANGE` record to span `start..=end`, keeping
+    /// whatever padding the producer put after the text.
+    pub fn set_time_range(&mut self, (start, end): (u64, u64)) {
+        let text_end = self
+            .data
+            .iter()
+            .rposition(u8::is_ascii_digit)
+            .map_or(0, |last| last + 1);
+        let mut data = format!("{start}-{end}").into_bytes();
+        data.extend_from_slice(&self.data[text_end..]);
+        self.data = data;
+    }
+}
+
+/// User id, record id and payload hash of a header record.
+pub type VlrDigest = (String, u16, u64);
+
+/// Whether an input's record of this kind must not be forwarded: the
+/// converter writes its own, or the record describes the input's point
+/// order or data the output does not hold.
+fn is_converter_owned_vlr(user_id: &str, record_id: u16) -> bool {
+    match user_id {
+        // The output carries one WKT record, chosen by `validate`.
+        "LASF_Projection" => true,
+        // Compression and indexes over the input's point order.
+        "laszip encoded" | "copc" | "copc_temporal" => true,
+        "LAStools" => record_id == 30,
+        // Extra Bytes (4) take their own path; waveform records (100..=354,
+        // 65535) describe packets the output drops. The classification
+        // lookup (0) and the text description (3) still hold.
+        "LASF_Spec" => !matches!(record_id, 0 | 3),
+        _ => false,
+    }
+}
+
+/// The records of the file at `path` to forward.
+fn forwardable_vlrs(path: &Path, header: &las::Header) -> Vec<ForwardedVlr> {
+    let vlrs = header
+        .vlrs()
+        .iter()
+        .filter(|v| !is_converter_owned_vlr(&v.user_id, v.record_id))
+        .map(|v| ForwardedVlr {
+            user_id: v.user_id.clone(),
+            record_id: v.record_id,
+            description: v.description.clone(),
+            data: v.data.clone(),
+            extended: false,
+        });
+    let mut evlrs = Vec::new();
+    if let Err(e) = read_forwardable_evlrs(path, &mut evlrs) {
+        warn!("Could not read every EVLR of {path:?}, forwarding those read: {e}");
+    }
+    vlrs.chain(evlrs).collect()
+}
+
+/// Append the EVLRs to forward of the LAS 1.4 file at `path` to `out`.
+///
+/// Read here because `las` loads only the first EVLR of a file, and loads
+/// it whole: this walks all of them and skips the payloads that are not
+/// forwarded (a COPC hierarchy, waveform packets).
+fn read_forwardable_evlrs(path: &Path, out: &mut Vec<ForwardedVlr>) -> Result<()> {
+    let las_string = |bytes: &[u8]| -> String {
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    };
+    let mut file = BufReader::new(File::open(path)?);
+    let mut header = [0u8; 247];
+    // Only LAS 1.4 has EVLRs; an older header is shorter than this.
+    if file.read_exact(&mut header).is_err() || header[24..26] != [1, 4] {
+        return Ok(());
+    }
+    let start = u64::from_le_bytes(header[235..243].try_into()?);
+    let count = u32::from_le_bytes(header[243..247].try_into()?);
+    if count == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    for _ in 0..count {
+        let mut record = [0u8; 60];
+        file.read_exact(&mut record)?;
+        let user_id = las_string(&record[2..18]);
+        let record_id = u16::from_le_bytes(record[18..20].try_into()?);
+        let length = u64::from_le_bytes(record[20..28].try_into()?);
+        if is_converter_owned_vlr(&user_id, record_id) {
+            file.seek_relative(i64::try_from(length)?)?;
+            continue;
+        }
+        let mut data = Vec::new();
+        file.by_ref().take(length).read_to_end(&mut data)?;
+        anyhow::ensure!(
+            data.len() as u64 == length,
+            "EVLR {user_id}/{record_id} runs past the end of the file"
+        );
+        out.push(ForwardedVlr {
+            user_id,
+            record_id,
+            description: las_string(&record[28..60]),
+            data,
+            extended: true,
+        });
+    }
+    Ok(())
 }
 
 /// Stable 64-bit hash of a byte payload. SipHash-1-3 with a fixed seed
@@ -1443,6 +1592,9 @@ pub struct OctreeBuilder {
     /// (validated upstream); a single canonical copy lives here and is
     /// re-emitted into the output COPC unchanged.
     pub extra_bytes_vlr: Option<Vec<u8>>,
+    /// Input header records written to the output unchanged: those
+    /// validate found every input to agree on.
+    pub forwarded_vlrs: Vec<ForwardedVlr>,
     /// Trailing extra-byte width of every point record. Zero when the
     /// inputs declare no extras. Validated to be uniform across input files.
     pub num_extra_bytes: u16,
@@ -1484,12 +1636,20 @@ impl OctreeBuilder {
         // carry raw VLR bytes so we can pick the first non-None ones after
         // the parallel scan. Post-aggregation we drop every per-file Vec
         // and keep only one canonical copy of each.
-        type PerFileEntry = (ScanResult, Option<Vec<u8>>, Option<Vec<u8>>);
+        // The last one holds the records to forward, for the first file
+        // only: the others keep just the digests in their `ScanResult`.
+        type PerFileEntry = (
+            ScanResult,
+            Option<Vec<u8>>,
+            Option<Vec<u8>>,
+            Vec<ForwardedVlr>,
+        );
 
         let done = std::sync::atomic::AtomicU64::new(0);
         let per_file: Result<Vec<PerFileEntry>> = input_files
             .par_iter()
-            .map(|path| -> Result<PerFileEntry> {
+            .enumerate()
+            .map(|(index, path)| -> Result<PerFileEntry> {
                 let reader = las::Reader::from_path(path)
                     .with_context(|| format!("Cannot open {:?}", path))?;
                 let header = reader.header();
@@ -1534,6 +1694,12 @@ impl OctreeBuilder {
                     .as_ref()
                     .map(crate::extra_bytes::schema_hash);
                 let num_extra_bytes = header.point_format().extra_bytes;
+                let mut vlrs = forwardable_vlrs(path, header);
+                let forwarded_vlr_digests = vlrs.iter().map(ForwardedVlr::digest).collect();
+                let recording_time_range = vlrs.iter().find_map(ForwardedVlr::time_range);
+                if index > 0 {
+                    vlrs.clear();
+                }
                 Ok((
                     ScanResult {
                         bounds,
@@ -1551,9 +1717,12 @@ impl OctreeBuilder {
                         point_format_id: header.point_format().to_u8().unwrap_or(0),
                         gps_time_standard: header.gps_time_type().is_standard(),
                         max_laz_chunk_points: max_laz_chunk_points(path, header),
+                        forwarded_vlr_digests,
+                        recording_time_range,
                     },
                     wkt_bytes,
                     extra_bytes_vlr,
+                    vlrs,
                 ))
             })
             .collect();
@@ -1562,7 +1731,11 @@ impl OctreeBuilder {
         let mut canonical_wkt: Option<Vec<u8>> = None;
         let mut canonical_extra_bytes_vlr: Option<Vec<u8>> = None;
         let mut results: Vec<ScanResult> = Vec::with_capacity(per_file.len());
-        for (sr, wkt, eb) in per_file {
+        let mut forwarded_vlrs: Vec<ForwardedVlr> = Vec::new();
+        for (sr, wkt, eb, vlrs) in per_file {
+            if results.is_empty() {
+                forwarded_vlrs = vlrs;
+            }
             if canonical_wkt.is_none()
                 && let Some(bytes) = wkt
             {
@@ -1579,6 +1752,7 @@ impl OctreeBuilder {
             results,
             canonical_wkt,
             canonical_extra_bytes_vlr,
+            forwarded_vlrs,
         })
     }
 
@@ -1703,6 +1877,7 @@ impl OctreeBuilder {
             tmp_dir,
             wkt_crs: validated.wkt_crs.clone(),
             extra_bytes_vlr: validated.extra_bytes_vlr.clone(),
+            forwarded_vlrs: validated.forwarded_vlrs.clone(),
             num_extra_bytes,
             point_format: validated.point_format,
             gps_time_standard: validated.gps_time_standard,

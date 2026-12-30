@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Header records the converter does not interpret are forwarded to the
+  output unchanged, VLRs as VLRs and EVLRs as EVLRs: producer metadata
+  such as a time format, an acquisition epoch or extra CRS encodings was
+  dropped before. In a merge only the records every input holds with the
+  same payload are kept, except a `CG_TIME_RANGE` record (Phoenix
+  SpatialExplorer's recording time range, which gives the GPS week of
+  week-time files): when every input holds one, the output's spans them
+  all, with a warning when that is more than 7 days of week-time
+  recordings, where the week of a point can no longer be told. Not
+  forwarded: `LASF_Projection` records (the
+  output carries one WKT record), the Extra Bytes record (merged as
+  before), waveform records, and records tied to the input's point
+  order (`laszip encoded`, `copc`, `copc_temporal`, a `LAStools` spatial
+  index).
+
 ## [0.18.1] - 2026-11-27
 
 ### Changed

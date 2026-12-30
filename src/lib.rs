@@ -291,6 +291,9 @@ struct PipelineInner {
     /// Single canonical Extra Bytes VLR payload from the first scanned
     /// file (if any). Same O(1)-memory rationale as `canonical_wkt`.
     canonical_extra_bytes_vlr: Option<Vec<u8>>,
+    /// The first scanned file's header records that the converter does
+    /// not interpret; validate picks those to copy to the output.
+    forwarded_vlrs: Vec<octree::ForwardedVlr>,
     validated: Option<validate::ValidatedInputs>,
     builder: Option<OctreeBuilder>,
     node_keys: Option<Vec<(VoxelKey, usize)>>,
@@ -312,6 +315,7 @@ impl Pipeline<Scanned> {
                 scan_results: scan_output.results,
                 canonical_wkt: scan_output.canonical_wkt,
                 canonical_extra_bytes_vlr: scan_output.canonical_extra_bytes_vlr,
+                forwarded_vlrs: scan_output.forwarded_vlrs,
                 validated: None,
                 builder: None,
                 node_keys: None,
@@ -329,6 +333,7 @@ impl Pipeline<Scanned> {
             &self.inner.scan_results,
             self.inner.canonical_wkt.take(),
             self.inner.canonical_extra_bytes_vlr.take(),
+            std::mem::take(&mut self.inner.forwarded_vlrs),
             self.inner.config.temporal_index,
             self.inner.config.assign_wkt_crs.as_deref(),
         )?;
