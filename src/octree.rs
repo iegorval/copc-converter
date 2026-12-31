@@ -1374,18 +1374,24 @@ fn forwardable_vlrs(path: &Path, header: &las::Header) -> Vec<ForwardedVlr> {
             extended: false,
         });
     let mut evlrs = Vec::new();
-    if let Err(e) = read_forwardable_evlrs(path, &mut evlrs) {
+    if let Err(e) = read_forwardable_evlrs(path, MAX_FORWARDED_EVLR_BYTES, &mut evlrs) {
         warn!("Could not read every EVLR of {path:?}, forwarding those read: {e}");
     }
     vlrs.chain(evlrs).collect()
 }
 
-/// Append the EVLRs to forward of the LAS 1.4 file at `path` to `out`.
+/// The largest EVLR that is forwarded. Forwarded records stay in memory
+/// until the output is written and are not part of the memory budget;
+/// producer metadata is far smaller, so a larger record is skipped unread.
+const MAX_FORWARDED_EVLR_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Append the EVLRs to forward of the LAS 1.4 file at `path` to `out`,
+/// each of at most `max_bytes`.
 ///
 /// Read here because `las` loads only the first EVLR of a file, and loads
 /// it whole: this walks all of them and skips the payloads that are not
 /// forwarded (a COPC hierarchy, waveform packets).
-fn read_forwardable_evlrs(path: &Path, out: &mut Vec<ForwardedVlr>) -> Result<()> {
+fn read_forwardable_evlrs(path: &Path, max_bytes: u64, out: &mut Vec<ForwardedVlr>) -> Result<()> {
     let las_string = |bytes: &[u8]| -> String {
         let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
         String::from_utf8_lossy(&bytes[..end]).into_owned()
@@ -1424,7 +1430,14 @@ fn read_forwardable_evlrs(path: &Path, out: &mut Vec<ForwardedVlr>) -> Result<()
             length <= left,
             "EVLR {user_id}/{record_id} states {length} bytes, but only {left} are left in the file"
         );
-        if is_converter_owned_vlr(&user_id, record_id) {
+        let owned = is_converter_owned_vlr(&user_id, record_id);
+        if !owned && length > max_bytes {
+            warn!(
+                "EVLR {user_id}/{record_id} of {path:?} is not forwarded: its {length} bytes \
+                 are more than the {max_bytes} a forwarded record may have"
+            );
+        }
+        if owned || length > max_bytes {
             file.seek_relative(i64::try_from(length)?)?;
             continue;
         }
@@ -1607,8 +1620,8 @@ pub struct OctreeBuilder {
     /// re-emitted into the output COPC unchanged.
     pub extra_bytes_vlr: Option<Vec<u8>>,
     /// Input header records written to the output unchanged: those
-    /// validate found every input to agree on.
-    pub forwarded_vlrs: Vec<ForwardedVlr>,
+    /// validate found every input to agree on (shared with it, not copied).
+    pub forwarded_vlrs: Arc<[ForwardedVlr]>,
     /// Trailing extra-byte width of every point record. Zero when the
     /// inputs declare no extras. Validated to be uniform across input files.
     pub num_extra_bytes: u16,
@@ -1891,7 +1904,7 @@ impl OctreeBuilder {
             tmp_dir,
             wkt_crs: validated.wkt_crs.clone(),
             extra_bytes_vlr: validated.extra_bytes_vlr.clone(),
-            forwarded_vlrs: validated.forwarded_vlrs.clone(),
+            forwarded_vlrs: Arc::clone(&validated.forwarded_vlrs),
             num_extra_bytes,
             point_format: validated.point_format,
             gps_time_standard: validated.gps_time_standard,
@@ -3717,8 +3730,12 @@ mod tests {
     }
 
     fn read_evlrs(path: &Path) -> (Vec<(String, Vec<u8>)>, Option<String>) {
+        read_evlrs_up_to(path, MAX_FORWARDED_EVLR_BYTES)
+    }
+
+    fn read_evlrs_up_to(path: &Path, max_bytes: u64) -> (Vec<(String, Vec<u8>)>, Option<String>) {
         let mut evlrs = Vec::new();
-        let error = read_forwardable_evlrs(path, &mut evlrs).err();
+        let error = read_forwardable_evlrs(path, max_bytes, &mut evlrs).err();
         let _ = std::fs::remove_file(path);
         (
             evlrs.into_iter().map(|v| (v.user_id, v.data)).collect(),
@@ -3778,6 +3795,27 @@ mod tests {
         let (evlrs, error) = read_evlrs(&write_evlr_file("count", None, 3, &two));
         assert_eq!(evlrs.len(), 2);
         assert!(error.is_some());
+    }
+
+    /// A record above the size limit is skipped unread; the records
+    /// around it are forwarded.
+    #[test]
+    fn evlrs_above_the_size_limit_are_not_forwarded() {
+        let records: [(&str, u64, &[u8]); 3] = [
+            ("FIRST", 3, b"one"),
+            ("LARGE", 5, b"12345"),
+            ("THIRD", 4, b"four"),
+        ];
+        let around = vec![
+            ("FIRST".to_owned(), b"one".to_vec()),
+            ("THIRD".to_owned(), b"four".to_vec()),
+        ];
+        assert_eq!(
+            read_evlrs_up_to(&write_evlr_file("limit", None, 3, &records), 4),
+            (around, None)
+        );
+        let (all, error) = read_evlrs_up_to(&write_evlr_file("at_limit", None, 3, &records), 5);
+        assert_eq!((all.len(), error), (3, None));
     }
 
     #[test]

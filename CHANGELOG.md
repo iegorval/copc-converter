@@ -28,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index), and with `--assign-crs` a producer's own copies of the CRS
   (`CRS_*` records of Phoenix SpatialExplorer), which would contradict
   the assigned one. An EVLR start or length that does not fit the file is reported
-  and the conversion goes on with the records read so far.
+  and the conversion goes on with the records read so far. An EVLR of
+  more than 64 MiB is not forwarded, with a warning: forwarded records
+  are held in memory, outside the memory budget.
 
 ## [0.18.1] - 2026-11-27
 

@@ -6,6 +6,7 @@ use crate::octree::{
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// Validated output: consistent properties across all input files.
@@ -24,8 +25,9 @@ pub struct ValidatedInputs {
     /// Header records the converter does not interpret, to copy to the
     /// output: the first file's, less any that another input lacks or
     /// holds with a different payload. A `CG_TIME_RANGE` record that
-    /// every input holds is kept, spanning all their recordings.
-    pub forwarded_vlrs: Vec<ForwardedVlr>,
+    /// every input holds is kept, spanning all their recordings. Shared
+    /// with the octree builder, so a large record is in memory once.
+    pub forwarded_vlrs: Arc<[ForwardedVlr]>,
     /// Trailing extra-byte width per point record. Zero when no extras
     /// are declared. Validated to be uniform across all inputs.
     pub num_extra_bytes: u16,
@@ -423,7 +425,7 @@ pub fn validate(
     Ok(ValidatedInputs {
         wkt_crs: canonical_wkt,
         extra_bytes_vlr,
-        forwarded_vlrs,
+        forwarded_vlrs: forwarded_vlrs.into(),
         num_extra_bytes: reference_num_extras,
         point_format,
         gps_time_standard,
@@ -860,11 +862,11 @@ mod tests {
         let files = vec![PathBuf::from("a.laz")];
         let alone = std::slice::from_ref(&a);
         let v = validate(&files, alone, None, None, first.clone(), None, None).unwrap();
-        assert_eq!(v.forwarded_vlrs, first);
+        assert_eq!(&v.forwarded_vlrs[..], first);
 
         let files = vec![PathBuf::from("a.laz"), PathBuf::from("b.laz")];
         let v = validate(&files, &[a, b], None, None, first, None, None).unwrap();
-        assert_eq!(v.forwarded_vlrs, vec![shared]);
+        assert_eq!(&v.forwarded_vlrs[..], [shared]);
     }
 
     fn time_range(data: &[u8]) -> ForwardedVlr {
@@ -895,14 +897,14 @@ mod tests {
         // A single input keeps its bytes, even when they are not canonical.
         let alone = [result_with_records(std::slice::from_ref(&a))];
         let v = validate(&files[..1], &alone, None, None, vec![a.clone()], None, None).unwrap();
-        assert_eq!(v.forwarded_vlrs, vec![a.clone()]);
+        assert_eq!(&v.forwarded_vlrs[..], std::slice::from_ref(&a));
 
         let both = [
             result_with_records(std::slice::from_ref(&a)),
             result_with_records(std::slice::from_ref(&b)),
         ];
         let v = validate(&files, &both, None, None, vec![a.clone()], None, None).unwrap();
-        assert_eq!(v.forwarded_vlrs, vec![time_range(b"100-300\0")]);
+        assert_eq!(&v.forwarded_vlrs[..], [time_range(b"100-300\0")]);
 
         let one_without = [
             result_with_records(std::slice::from_ref(&a)),
@@ -969,10 +971,10 @@ mod tests {
         let results = [result_with_records(&records)];
 
         let v = validate(&files, &results, None, None, records.clone(), None, None).unwrap();
-        assert_eq!(v.forwarded_vlrs, records);
+        assert_eq!(&v.forwarded_vlrs[..], records);
 
         let v = validate(&files, &results, None, None, records, None, Some(WGS84_WKT)).unwrap();
-        assert_eq!(v.forwarded_vlrs, vec![epoch]);
+        assert_eq!(&v.forwarded_vlrs[..], [epoch]);
         assert_eq!(
             dropped_record_warnings(&results, &v.forwarded_vlrs, true),
             ["Header record CRS_EPSG/1 is not written to the output: \
