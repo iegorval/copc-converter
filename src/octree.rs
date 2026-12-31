@@ -1619,7 +1619,7 @@ pub struct OctreeBuilder {
     /// (validated upstream); a single canonical copy lives here and is
     /// re-emitted into the output COPC unchanged.
     pub extra_bytes_vlr: Option<Vec<u8>>,
-    /// Input header records written to the output unchanged: those
+    /// Input header records written to the output, payload unchanged: those
     /// validate found every input to agree on (shared with it, not copied).
     pub forwarded_vlrs: Arc<[ForwardedVlr]>,
     /// Trailing extra-byte width of every point record. Zero when the

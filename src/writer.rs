@@ -322,7 +322,7 @@ pub fn write_copc(
     }
 
     // -----------------------------------------------------------------------
-    // Further VLRs (optional): input records forwarded unchanged.
+    // Further VLRs (optional): input records forwarded, payload unchanged.
     // -----------------------------------------------------------------------
     for vlr in &forwarded_vlrs {
         write_vlr(
@@ -555,7 +555,7 @@ pub fn write_copc(
     }
 
     // -----------------------------------------------------------------------
-    // Further EVLRs (optional): input records forwarded unchanged.
+    // Further EVLRs (optional): input records forwarded, payload unchanged.
     // -----------------------------------------------------------------------
     for evlr in &forwarded_evlrs {
         write_evlr(
