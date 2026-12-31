@@ -1291,8 +1291,10 @@ pub struct ScanOutput {
 }
 
 /// A header record (VLR or EVLR) of the inputs that the converter does not
-/// interpret and writes to the output as it found it: producer metadata
-/// such as a time format, an acquisition epoch or extra CRS encodings.
+/// interpret and writes to the output: producer metadata such as a time
+/// format, an acquisition epoch or extra CRS encodings. The payload is
+/// kept byte for byte; the user id and the description are carried as
+/// text, so bytes that are not valid UTF-8 are replaced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForwardedVlr {
     pub user_id: String,

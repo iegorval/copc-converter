@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Header records the converter does not interpret are forwarded to the
-  output unchanged, VLRs as VLRs and EVLRs as EVLRs: producer metadata
+  output, VLRs as VLRs and EVLRs as EVLRs, with their payload byte for
+  byte (user ids and descriptions are carried as text: bytes that are
+  not valid UTF-8 are replaced): producer metadata
   such as a time format, an acquisition epoch or extra CRS encodings was
   dropped before. In a merge only the records every input holds with the
   same payload are kept, and a warning names each record that is not,
