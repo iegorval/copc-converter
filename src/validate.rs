@@ -1,8 +1,12 @@
 /// Validate consistency of scanned input files before building the octree.
 use crate::Error;
 use crate::extra_bytes::{ParsedExtraBytes, diff_schemas, merge_stats_into_canonical};
-use crate::octree::{CrsKind, ScanResult, get_epsg_from_wkt_crs_bytes, input_to_copc_format};
+use crate::octree::{
+    CrsKind, ForwardedVlr, ScanResult, get_epsg_from_wkt_crs_bytes, input_to_copc_format,
+};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// Validated output: consistent properties across all input files.
@@ -18,6 +22,12 @@ pub struct ValidatedInputs {
     /// across every input so the output COPC honestly advertises the
     /// full range of merged data. `None` when no input declares extras.
     pub extra_bytes_vlr: Option<Vec<u8>>,
+    /// Header records the converter does not interpret, to copy to the
+    /// output: the first file's, less any that another input lacks or
+    /// holds with a different payload. A `CG_TIME_RANGE` record that
+    /// every input holds is kept, spanning all their recordings. Shared
+    /// with the octree builder, so a large record is in memory once.
+    pub forwarded_vlrs: Arc<[ForwardedVlr]>,
     /// Trailing extra-byte width per point record. Zero when no extras
     /// are declared. Validated to be uniform across all inputs.
     pub num_extra_bytes: u16,
@@ -109,6 +119,90 @@ pub(crate) fn normalize_assigned_wkt(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(wkt)
 }
 
+/// Whether a record is a producer's own copy of the CRS: Phoenix
+/// SpatialExplorer writes it in several encodings (`CRS_EPSG`,
+/// `CRS_WKT2_2019`, `CRS_PROJ_JSON`, ...) beside the LAS WKT record.
+/// With an assigned CRS these would contradict the output's WKT.
+fn is_producer_crs_record(user_id: &str) -> bool {
+    user_id.starts_with("CRS_")
+}
+
+/// One warning for each header record of the inputs that the output
+/// does not carry, by user id and record id: a record whose content
+/// differs between the inputs, or that only some of them hold, whichever
+/// input that is, or a producer's copy of the CRS when one is assigned.
+fn dropped_record_warnings(
+    results: &[ScanResult],
+    forwarded_vlrs: &[ForwardedVlr],
+    crs_assigned: bool,
+) -> Vec<String> {
+    let kept: BTreeSet<(&str, u16)> = forwarded_vlrs
+        .iter()
+        .map(|v| (v.user_id.as_str(), v.record_id))
+        .collect();
+    let held: BTreeSet<(&str, u16)> = results
+        .iter()
+        .flat_map(|r| &r.forwarded_vlr_digests)
+        .map(|(user_id, record_id, _)| (user_id.as_str(), *record_id))
+        .collect();
+    held.difference(&kept)
+        .map(|&(user_id, record_id)| {
+            let holders = results
+                .iter()
+                .filter(|r| {
+                    r.forwarded_vlr_digests
+                        .iter()
+                        .any(|(u, id, _)| u == user_id && *id == record_id)
+                })
+                .count();
+            let reason = if crs_assigned && is_producer_crs_record(user_id) {
+                "it holds the inputs' CRS, which the assigned CRS replaces".to_owned()
+            } else if holders == results.len() {
+                "its content differs between the inputs".to_owned()
+            } else {
+                format!("only {holders} of the {} inputs hold it", results.len())
+            };
+            format!("Header record {user_id}/{record_id} is not written to the output: {reason}")
+        })
+        .collect()
+}
+
+/// A GPS week, in nanoseconds.
+const WEEK_NS: u64 = 7 * 24 * 3600 * 1_000_000_000;
+
+/// The warning for an output whose point times are seconds of the GPS
+/// week while its recording time range is longer than a week: two points
+/// of different weeks can then carry the same time, so a reader cannot
+/// tell the week of a point. The output itself is complete.
+///
+/// Whether the times are seconds of the week comes from the `TIME_FORMAT`
+/// record (Phoenix SpatialExplorer, which does not set the header's GPS
+/// time type reliably) and from the header only when there is none.
+fn week_time_span_warning(
+    time_range: Option<(u64, u64)>,
+    forwarded_vlrs: &[ForwardedVlr],
+    gps_time_standard: bool,
+) -> Option<String> {
+    let (start, end) = time_range?;
+    let span = end.saturating_sub(start);
+    let week_time = forwarded_vlrs
+        .iter()
+        .find(|v| v.user_id == "TIME_FORMAT" && v.record_id == 9200)
+        .map_or(!gps_time_standard, |v| {
+            String::from_utf8_lossy(&v.data)
+                .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0')
+                == "Time of Week (seconds)"
+        });
+    (week_time && span > WEEK_NS).then(|| {
+        format!(
+            "The inputs' recordings span {:.1} days and their point times are seconds of \
+             the GPS week: over more than 7 days the week of a point cannot be told from \
+             the output",
+            span as f64 / 86_400e9
+        )
+    })
+}
+
 /// Check that all scanned files agree on CRS and point format,
 /// and derive the COPC output point format.
 ///
@@ -119,6 +213,7 @@ pub fn validate(
     results: &[ScanResult],
     canonical_wkt: Option<Vec<u8>>,
     canonical_extra_bytes_vlr: Option<Vec<u8>>,
+    forwarded_vlrs: Vec<ForwardedVlr>,
     temporal_index: Option<u32>,
     assigned_wkt: Option<&[u8]>,
 ) -> crate::Result<ValidatedInputs> {
@@ -276,6 +371,51 @@ pub fn validate(
         (vlr, _) => vlr,
     };
 
+    // A record only some inputs hold, or hold with another payload, would
+    // not describe the merged output. The recording time range is the
+    // exception: when every input holds one, the output's spans them all.
+    let merged_time_range = results
+        .iter()
+        .map(|r| r.recording_time_range)
+        .collect::<Option<Vec<_>>>()
+        .and_then(|ranges| {
+            let start = ranges.iter().map(|r| r.0).min()?;
+            let end = ranges.iter().map(|r| r.1).max()?;
+            Some((start, end))
+        });
+    let candidates = forwarded_vlrs.len();
+    let forwarded_vlrs: Vec<ForwardedVlr> = forwarded_vlrs
+        .into_iter()
+        .filter_map(|mut vlr| {
+            if assigned_wkt.is_some() && is_producer_crs_record(&vlr.user_id) {
+                return None;
+            }
+            if let (Some(own), Some(merged)) = (vlr.time_range(), merged_time_range) {
+                if own != merged {
+                    vlr.set_time_range(merged);
+                }
+                return Some(vlr);
+            }
+            let digest = vlr.digest();
+            results
+                .iter()
+                .all(|r| r.forwarded_vlr_digests.contains(&digest))
+                .then_some(vlr)
+        })
+        .collect();
+    debug!(
+        "Forwarding {} of the first input's {candidates} uninterpreted header records",
+        forwarded_vlrs.len()
+    );
+    for message in dropped_record_warnings(results, &forwarded_vlrs, assigned_wkt.is_some()) {
+        warn!("{message}");
+    }
+    if let Some(message) =
+        week_time_span_warning(merged_time_range, &forwarded_vlrs, gps_time_standard)
+    {
+        warn!("{message}");
+    }
+
     let point_format = input_to_copc_format(first_format);
     debug!(
         "Input point format: {first_format}, output COPC point format: {point_format}, \
@@ -285,6 +425,7 @@ pub fn validate(
     Ok(ValidatedInputs {
         wkt_crs: canonical_wkt,
         extra_bytes_vlr,
+        forwarded_vlrs: forwarded_vlrs.into(),
         num_extra_bytes: reference_num_extras,
         point_format,
         gps_time_standard,
@@ -346,7 +487,7 @@ fn extras_mismatch_error(
 mod tests {
     use super::*;
     use crate::extra_bytes::ParsedExtraBytes;
-    use crate::octree::{Bounds, ScanResult, bytes_hash};
+    use crate::octree::{Bounds, ForwardedVlr, ScanResult, bytes_hash};
 
     const WGS84_WKT: &[u8] = br#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]]"#;
     const EPSG3006_WKT: &[u8] = br#"PROJCRS["SWEREF99 TM",BASEGEOGCRS["SWEREF99",DATUM["SWEREF99",ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]],ID["EPSG",4619]],CONVERSION["SWEREF99 TM",METHOD["Transverse Mercator",ID["EPSG",9807]],PARAMETER["Latitude of natural origin",0,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],PARAMETER["Longitude of natural origin",15,ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],PARAMETER["Scale factor at natural origin",0.9996,SCALEUNIT["unity",1],ID["EPSG",8805]],PARAMETER["False easting",500000,LENGTHUNIT["metre",1],ID["EPSG",8806]],PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],CS[Cartesian,2],AXIS["northing (N)",north,ORDER[1],LENGTHUNIT["metre",1]],AXIS["easting (E)",east,ORDER[2],LENGTHUNIT["metre",1]],USAGE[SCOPE["Topographic mapping (medium and small scale)."],AREA["Sweden - onshore and offshore."],BBOX[54.96,10.03,69.07,24.17]],ID["EPSG",3006]]"#;
@@ -391,6 +532,8 @@ mod tests {
             point_format_id: fmt,
             gps_time_standard: true,
             max_laz_chunk_points: 0,
+            forwarded_vlr_digests: Vec::new(),
+            recording_time_range: None,
         }
     }
 
@@ -417,6 +560,8 @@ mod tests {
             point_format_id: fmt,
             gps_time_standard: true,
             max_laz_chunk_points: 0,
+            forwarded_vlr_digests: Vec::new(),
+            recording_time_range: None,
         }
     }
 
@@ -424,7 +569,7 @@ mod tests {
     fn validate_single_file() {
         let files = vec![PathBuf::from("a.laz")];
         let results = vec![make_result(None, 3)];
-        let v = validate(&files, &results, None, None, None, None).unwrap();
+        let v = validate(&files, &results, None, None, Vec::new(), None, None).unwrap();
         assert_eq!(v.point_format, 7);
         assert!(v.wkt_crs.is_none());
         assert!(v.extra_bytes_vlr.is_none());
@@ -439,7 +584,16 @@ mod tests {
             make_result(Some(CrsKind::WktHash(h)), 8),
             make_result(Some(CrsKind::WktHash(h)), 8),
         ];
-        let v = validate(&files, &results, Some(WGS84_WKT.to_vec()), None, None, None).unwrap();
+        let v = validate(
+            &files,
+            &results,
+            Some(WGS84_WKT.to_vec()),
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(v.point_format, 8);
         assert_eq!(v.wkt_crs.as_deref(), Some(WGS84_WKT));
     }
@@ -456,6 +610,7 @@ mod tests {
             &results,
             Some(EPSG3006_WKT.to_vec()),
             None,
+            Vec::new(),
             None,
             None,
         )
@@ -477,6 +632,7 @@ mod tests {
             &results,
             Some(EPSG3006_WKT.to_vec()),
             None,
+            Vec::new(),
             None,
             None,
         )
@@ -491,7 +647,7 @@ mod tests {
             make_result(Some(CrsKind::GeoTiffEpsg(3006, None)), 7),
             make_result(Some(CrsKind::GeoTiffEpsg(3006, None)), 7),
         ];
-        let v = validate(&files, &results, None, None, None, None).unwrap();
+        let v = validate(&files, &results, None, None, Vec::new(), None, None).unwrap();
         // The registry returns *some* WKT for EPSG:3006; we don't pin
         // the exact bytes (depends on crs-definitions version).
         assert!(v.wkt_crs.is_some());
@@ -506,8 +662,16 @@ mod tests {
             make_result(Some(CrsKind::WktHash(bytes_hash(WGS84_WKT))), 7),
             make_result(Some(CrsKind::WktHash(bytes_hash(EPSG3006_WKT))), 7),
         ];
-        let err =
-            validate(&files, &results, Some(WGS84_WKT.to_vec()), None, None, None).unwrap_err();
+        let err = validate(
+            &files,
+            &results,
+            Some(WGS84_WKT.to_vec()),
+            None,
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::CrsMismatch { .. }));
     }
 
@@ -532,6 +696,7 @@ mod tests {
             &results,
             Some(WGS84_WKT.to_vec()),
             None,
+            Vec::new(),
             None,
             Some(EPSG3006_WKT),
         )
@@ -544,7 +709,16 @@ mod tests {
     fn validate_assigned_crs_replaces_geotiff_keys() {
         let files = vec![PathBuf::from("a.laz")];
         let results = vec![make_result(Some(CrsKind::GeoTiffEpsg(3006, None)), 7)];
-        let v = validate(&files, &results, None, None, None, Some(WGS84_WKT)).unwrap();
+        let v = validate(
+            &files,
+            &results,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Some(WGS84_WKT),
+        )
+        .unwrap();
         assert_eq!(v.wkt_crs, Some([WGS84_WKT, b"\0"].concat()));
     }
 
@@ -582,7 +756,18 @@ mod tests {
         }
         let files = vec![PathBuf::from("a.laz")];
         let results = vec![make_result(None, 7)];
-        assert!(validate(&files, &results, None, None, None, Some(b"EPSG:28992")).is_err());
+        assert!(
+            validate(
+                &files,
+                &results,
+                None,
+                None,
+                Vec::new(),
+                None,
+                Some(b"EPSG:28992")
+            )
+            .is_err()
+        );
     }
 
     /// Assigning a CRS lifts only the CRS comparison.
@@ -590,7 +775,16 @@ mod tests {
     fn validate_assigned_crs_still_compares_point_formats() {
         let files = vec![PathBuf::from("a.laz"), PathBuf::from("b.laz")];
         let results = vec![make_result(None, 7), make_result(None, 0)];
-        let err = validate(&files, &results, None, None, None, Some(WGS84_WKT)).unwrap_err();
+        let err = validate(
+            &files,
+            &results,
+            None,
+            None,
+            Vec::new(),
+            None,
+            Some(WGS84_WKT),
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::PointFormatMismatch { .. }));
     }
 
@@ -608,6 +802,7 @@ mod tests {
             &results,
             Some(RD_NEW_WKT.to_vec()),
             None,
+            Vec::new(),
             None,
             None,
         )
@@ -619,7 +814,7 @@ mod tests {
     fn validate_format_mismatch() {
         let files = vec![PathBuf::from("a.laz"), PathBuf::from("b.laz")];
         let results = vec![make_result(None, 3), make_result(None, 7)];
-        let err = validate(&files, &results, None, None, None, None).unwrap_err();
+        let err = validate(&files, &results, None, None, Vec::new(), None, None).unwrap_err();
         assert!(matches!(err, Error::PointFormatMismatch { .. }));
     }
 
@@ -627,7 +822,7 @@ mod tests {
     fn validate_temporal_index_requires_gps_time() {
         let files = vec![PathBuf::from("a.laz")];
         let results = vec![make_result(None, 0)];
-        let err = validate(&files, &results, None, None, Some(1000), None).unwrap_err();
+        let err = validate(&files, &results, None, None, Vec::new(), Some(1000), None).unwrap_err();
         assert!(matches!(err, Error::NoGpsTime { .. }));
     }
 
@@ -635,8 +830,182 @@ mod tests {
     fn validate_temporal_index_with_gps_time() {
         let files = vec![PathBuf::from("a.laz")];
         let results = vec![make_result(None, 1)];
-        let v = validate(&files, &results, None, None, Some(1000), None).unwrap();
+        let v = validate(&files, &results, None, None, Vec::new(), Some(1000), None).unwrap();
         assert_eq!(v.point_format, 6);
+    }
+
+    fn forwarded(user_id: &str, data: &[u8]) -> ForwardedVlr {
+        ForwardedVlr {
+            user_id: user_id.to_owned(),
+            record_id: 1,
+            description: String::new(),
+            data: data.to_vec(),
+            extended: false,
+        }
+    }
+
+    /// Of the first file's records, only those every input holds with the
+    /// same payload are forwarded; a single input keeps all of its own.
+    #[test]
+    fn validate_forwards_the_records_every_input_agrees_on() {
+        let shared = forwarded("EPOCH", b"2015");
+        let differs = forwarded("TIME_RANGE", b"tile a");
+        let only_a = forwarded("ONLY_A", b"a");
+        let first = vec![shared.clone(), differs.clone(), only_a.clone()];
+
+        let mut a = make_result(None, 6);
+        a.forwarded_vlr_digests = first.iter().map(ForwardedVlr::digest).collect();
+        let mut b = make_result(None, 6);
+        b.forwarded_vlr_digests =
+            vec![forwarded("TIME_RANGE", b"tile b").digest(), shared.digest()];
+
+        let files = vec![PathBuf::from("a.laz")];
+        let alone = std::slice::from_ref(&a);
+        let v = validate(&files, alone, None, None, first.clone(), None, None).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], first);
+
+        let files = vec![PathBuf::from("a.laz"), PathBuf::from("b.laz")];
+        let v = validate(&files, &[a, b], None, None, first, None, None).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], [shared]);
+    }
+
+    fn time_range(data: &[u8]) -> ForwardedVlr {
+        ForwardedVlr {
+            user_id: "CG_TIME_RANGE".to_owned(),
+            record_id: 9300,
+            description: String::new(),
+            data: data.to_vec(),
+            extended: false,
+        }
+    }
+
+    fn result_with_records(records: &[ForwardedVlr]) -> ScanResult {
+        let mut result = make_result(None, 6);
+        result.forwarded_vlr_digests = records.iter().map(ForwardedVlr::digest).collect();
+        result.recording_time_range = records.iter().find_map(ForwardedVlr::time_range);
+        result
+    }
+
+    /// The recording time range is merged instead of compared: earliest
+    /// start to latest end. It is dropped only when an input has none.
+    #[test]
+    fn validate_merges_the_recording_time_range() {
+        let files = vec![PathBuf::from("a.laz"), PathBuf::from("b.laz")];
+        let a = time_range(b"0200-300\0");
+        let b = time_range(b"100-250");
+
+        // A single input keeps its bytes, even when they are not canonical.
+        let alone = [result_with_records(std::slice::from_ref(&a))];
+        let v = validate(&files[..1], &alone, None, None, vec![a.clone()], None, None).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], std::slice::from_ref(&a));
+
+        let both = [
+            result_with_records(std::slice::from_ref(&a)),
+            result_with_records(std::slice::from_ref(&b)),
+        ];
+        let v = validate(&files, &both, None, None, vec![a.clone()], None, None).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], [time_range(b"100-300\0")]);
+
+        let one_without = [
+            result_with_records(std::slice::from_ref(&a)),
+            result_with_records(&[]),
+        ];
+        let v = validate(
+            &files,
+            &one_without,
+            None,
+            None,
+            vec![a.clone()],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(v.forwarded_vlrs.is_empty());
+
+        // Text that is not a range falls back to the comparison.
+        let unreadable = time_range(b"unknown");
+        let mixed = [
+            result_with_records(std::slice::from_ref(&a)),
+            result_with_records(std::slice::from_ref(&unreadable)),
+        ];
+        let v = validate(&files, &mixed, None, None, vec![a], None, None).unwrap();
+        assert!(v.forwarded_vlrs.is_empty());
+    }
+
+    /// Every record the output lacks is named once, with the reason, also
+    /// when it is the first input that lacks it. Kept records are not.
+    #[test]
+    fn dropped_records_are_warned_about_by_name() {
+        let shared = forwarded("EPOCH", b"2015");
+        let a = [
+            shared.clone(),
+            forwarded("TILE", b"a"),
+            forwarded("ONLY_A", b"a"),
+        ];
+        let b = [
+            shared.clone(),
+            forwarded("TILE", b"b"),
+            forwarded("ONLY_B", b"b"),
+        ];
+        let results = [result_with_records(&a), result_with_records(&b)];
+
+        assert_eq!(
+            dropped_record_warnings(&results, std::slice::from_ref(&shared), false),
+            [
+                "Header record ONLY_A/1 is not written to the output: only 1 of the 2 inputs hold it",
+                "Header record ONLY_B/1 is not written to the output: only 1 of the 2 inputs hold it",
+                "Header record TILE/1 is not written to the output: its content differs between the inputs",
+            ]
+        );
+        assert!(dropped_record_warnings(&results[..1], &a, false).is_empty());
+    }
+
+    /// An assigned CRS replaces the inputs': a producer's own copies of
+    /// it are not forwarded, and the warning says why. Without one they
+    /// are forwarded like any other record.
+    #[test]
+    fn validate_drops_producer_crs_records_when_a_crs_is_assigned() {
+        let files = vec![PathBuf::from("a.laz")];
+        let epoch = forwarded("EPOCH", b"2015");
+        let records = vec![forwarded("CRS_EPSG", b"32631"), epoch.clone()];
+        let results = [result_with_records(&records)];
+
+        let v = validate(&files, &results, None, None, records.clone(), None, None).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], records);
+
+        let v = validate(&files, &results, None, None, records, None, Some(WGS84_WKT)).unwrap();
+        assert_eq!(&v.forwarded_vlrs[..], [epoch]);
+        assert_eq!(
+            dropped_record_warnings(&results, &v.forwarded_vlrs, true),
+            ["Header record CRS_EPSG/1 is not written to the output: \
+              it holds the inputs' CRS, which the assigned CRS replaces"]
+        );
+    }
+
+    /// Only week-time recordings spanning more than a week are warned about.
+    #[test]
+    fn week_time_span_warning_needs_week_time_and_more_than_a_week() {
+        let time_format = |text: &[u8]| ForwardedVlr {
+            user_id: "TIME_FORMAT".to_owned(),
+            record_id: 9200,
+            ..time_range(text)
+        };
+        let week_time = [time_format(b"Time of Week (seconds)\0")];
+        let standard_time = [time_format(b"GPS Standard Time")];
+        let eight_days = Some((1_000, 1_000 + 8 * 86_400 * 1_000_000_000));
+        let six_days = Some((1_000, 1_000 + 6 * 86_400 * 1_000_000_000));
+
+        let message = week_time_span_warning(eight_days, &week_time, true).unwrap();
+        assert!(message.contains("span 8.0 days"), "{message}");
+        assert_eq!(week_time_span_warning(six_days, &week_time, true), None);
+        assert_eq!(
+            week_time_span_warning(eight_days, &standard_time, false),
+            None
+        );
+        assert_eq!(week_time_span_warning(None, &week_time, false), None);
+        // Without the record the header's GPS time type decides.
+        assert!(week_time_span_warning(eight_days, &[], false).is_some());
+        assert_eq!(week_time_span_warning(eight_days, &[], true), None);
     }
 
     #[test]
@@ -648,7 +1017,16 @@ mod tests {
             make_result_with_extras(None, parsed_a, 8, 3),
             make_result_with_extras(None, parsed_b, 8, 3),
         ];
-        let v = validate(&files, &results, None, Some(canonical), None, None).unwrap();
+        let v = validate(
+            &files,
+            &results,
+            None,
+            Some(canonical),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(v.num_extra_bytes, 8);
         let merged = ParsedExtraBytes::parse(v.extra_bytes_vlr.as_ref().unwrap()).unwrap();
         assert_eq!(merged.stats[0].min[0], -1.0);
@@ -668,7 +1046,16 @@ mod tests {
             make_result_with_extras(None, parsed_a, 8, 3),
             make_result_with_extras(None, parsed_b, 8, 3),
         ];
-        let v = validate(&files, &results, None, Some(canonical), None, None).unwrap();
+        let v = validate(
+            &files,
+            &results,
+            None,
+            Some(canonical),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
         let merged = ParsedExtraBytes::parse(v.extra_bytes_vlr.as_ref().unwrap()).unwrap();
         // Output stats must be the union: min from a, max from b.
         assert_eq!(merged.stats[0].min[0], -4.5);
@@ -684,7 +1071,16 @@ mod tests {
             make_result_with_extras(None, parsed_a, 2, 3),
             make_result_with_extras(None, parsed_b, 4, 3),
         ];
-        let err = validate(&files, &results, None, Some(canonical), None, None).unwrap_err();
+        let err = validate(
+            &files,
+            &results,
+            None,
+            Some(canonical),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
         let Error::ExtraBytesMismatch {
             file_a,
             file_b,
@@ -717,7 +1113,16 @@ mod tests {
             make_result_with_extras(None, parsed_a, 8, 3),
             make_result(None, 3), // no extras
         ];
-        let err = validate(&files, &results, None, Some(canonical), None, None).unwrap_err();
+        let err = validate(
+            &files,
+            &results,
+            None,
+            Some(canonical),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
         let Error::ExtraBytesMismatch { detail, .. } = err else {
             panic!("expected ExtraBytesMismatch");
         };
@@ -743,7 +1148,16 @@ mod tests {
             make_result_with_extras(None, parsed_a, 2, 3),
             make_result_with_extras(None, parsed_b, 4, 3),
         ];
-        let err = validate(&files, &results, None, Some(canonical), None, None).unwrap_err();
+        let err = validate(
+            &files,
+            &results,
+            None,
+            Some(canonical),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap_err();
         let Error::ExtraBytesMismatch { detail, .. } = err else {
             panic!("expected ExtraBytesMismatch");
         };

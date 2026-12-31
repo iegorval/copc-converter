@@ -130,8 +130,21 @@ pub fn write_copc(
     if extra_bytes_vlr.is_some() {
         num_vlrs += 1;
     }
-    let offset_to_point_data: u32 =
-        375 + copc_info_vlr_size + laz_vlr_size + wkt_vlr_size + extra_bytes_vlr_size;
+    // Input records the converter does not interpret keep their place:
+    // header records after our own VLRs, extended ones after our EVLRs.
+    let (forwarded_evlrs, forwarded_vlrs): (Vec<_>, Vec<_>) =
+        builder.forwarded_vlrs.iter().partition(|v| v.extended);
+    let forwarded_vlrs_size: u32 = forwarded_vlrs
+        .iter()
+        .map(|v| 54 + v.data.len() as u32)
+        .sum();
+    num_vlrs += forwarded_vlrs.len() as u32;
+    let offset_to_point_data: u32 = 375
+        + copc_info_vlr_size
+        + laz_vlr_size
+        + wkt_vlr_size
+        + extra_bytes_vlr_size
+        + forwarded_vlrs_size;
 
     let copc_info_payload_pos: u64 = 375 + 54;
 
@@ -256,11 +269,9 @@ pub fn write_copc(
     w.write_f64::<LittleEndian>(min_z)?;
     w.write_u64::<LittleEndian>(0)?; // start of waveform data
     w.write_u64::<LittleEndian>(0)?; // start_of_first_EVLR – patched below
-    let num_evlrs: u32 = if config.temporal_index.is_some() {
-        2
-    } else {
-        1
-    };
+    // copc hierarchy, the optional temporal index, then the forwarded ones
+    let num_evlrs: u32 =
+        1 + u32::from(config.temporal_index.is_some()) + forwarded_evlrs.len() as u32;
     w.write_u32::<LittleEndian>(num_evlrs)?; // number of EVLRs
     w.write_u64::<LittleEndian>(actual_total_points)?;
     for _ in 0..15 {
@@ -308,6 +319,19 @@ pub fn write_copc(
     // -----------------------------------------------------------------------
     if let Some(eb_data) = extra_bytes_vlr {
         write_vlr(&mut w, "LASF_Spec", 4, "Extra Bytes Record", eb_data)?;
+    }
+
+    // -----------------------------------------------------------------------
+    // Further VLRs (optional): input records forwarded, payload unchanged.
+    // -----------------------------------------------------------------------
+    for vlr in &forwarded_vlrs {
+        write_vlr(
+            &mut w,
+            &vlr.user_id,
+            vlr.record_id,
+            &vlr.description,
+            &vlr.data,
+        )?;
     }
 
     w.flush()?;
@@ -527,6 +551,19 @@ pub fn write_copc(
             1000,
             "temporal index",
             &temporal_payload,
+        )?;
+    }
+
+    // -----------------------------------------------------------------------
+    // Further EVLRs (optional): input records forwarded, payload unchanged.
+    // -----------------------------------------------------------------------
+    for evlr in &forwarded_evlrs {
+        write_evlr(
+            &mut w,
+            &evlr.user_id,
+            evlr.record_id,
+            &evlr.description,
+            &evlr.data,
         )?;
     }
 

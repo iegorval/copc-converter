@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Header records the converter does not interpret are forwarded to the
+  output, VLRs as VLRs and EVLRs as EVLRs, with their payload byte for
+  byte (user ids and descriptions are carried as text: bytes that are
+  not valid UTF-8 are replaced, and a name that this makes longer than
+  its 16 or 32 bytes is cut there): producer metadata
+  such as a time format, an acquisition epoch or extra CRS encodings was
+  dropped before. In a merge only the records every input holds with the
+  same payload are kept, and a warning names each record that is not,
+  except a `CG_TIME_RANGE` record (Phoenix
+  SpatialExplorer's recording time range, which gives the GPS week of
+  week-time files): when every input holds one, the output's spans them
+  all, with a warning when that is more than 7 days of week-time
+  recordings, where the week of a point can no longer be told. Not
+  forwarded: `LASF_Projection` records (the
+  output carries one WKT record), the Extra Bytes record (merged as
+  before), waveform records, and records tied to the input's point
+  order (`laszip encoded`, `copc`, `copc_temporal`, a `LAStools` spatial
+  index), and with `--assign-crs` a producer's own copies of the CRS
+  (`CRS_*` records of Phoenix SpatialExplorer), which would contradict
+  the assigned one. An EVLR length that does not fit the file is reported
+  and the conversion goes on with the records read so far (from the
+  second EVLR on: the first is read by the `las` library when it opens
+  the file, which fails on a wrong start or length as before). An EVLR of
+  more than 64 MiB is not forwarded, with a warning: forwarded records
+  are held in memory, outside the memory budget.
+
 ## [0.18.1] - 2026-11-27
 
 ### Changed
